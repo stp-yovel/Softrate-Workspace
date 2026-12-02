@@ -3,6 +3,7 @@ const mongoose = require('mongoose');
 const videoProgressSchema = new mongoose.Schema({
   videoId: { type: mongoose.Schema.Types.ObjectId, required: true },
   order: { type: Number, required: true },
+  dayNumber: { type: Number, default: 1 },
   title: { type: String, default: '' },
   isUnlocked: { type: Boolean, default: false },
   unlockedAt: { type: Date, default: null },

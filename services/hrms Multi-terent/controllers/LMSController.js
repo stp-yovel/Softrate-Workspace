@@ -68,21 +68,88 @@ async function ensureSoftrateNewbieCourse(LMSCourse, companyId) {
   return course;
 }
 
-// Helper to initialize enrollment video timeline
-function buildInitialVideoProgress(courseVideos, assignedAt = new Date()) {
-  return courseVideos.map((vid, idx) => {
-    const isFirst = idx === 0;
+// Helper to resolve an intern's start date, total duration in days, and current day
+async function getInternDurationContext(req) {
+  try {
+    const userId = req.user?.id;
+    const email = (req.user?.email || '').trim().toLowerCase();
+    const { Intern, User } = req.models || {};
+
+    let startRaw = null;
+    let endRaw = null;
+
+    if (Intern) {
+      let intern = null;
+      if (userId && mongoose.Types.ObjectId.isValid(userId)) {
+        intern = await Intern.findById(userId).select('onboardingDate endDate').lean();
+      }
+      if (!intern && email) {
+        intern = await Intern.findOne({ email: new RegExp(`^${email.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i') })
+          .select('onboardingDate endDate')
+          .lean();
+      }
+      if (intern) {
+        startRaw = intern.onboardingDate || null;
+        endRaw = intern.endDate || null;
+      }
+    }
+
+    if ((!startRaw || !endRaw) && User && userId && mongoose.Types.ObjectId.isValid(userId)) {
+      const userDoc = await User.findById(userId).select('employment').lean();
+      if (userDoc?.employment) {
+        startRaw = startRaw || userDoc.employment.joinedAt || null;
+        endRaw = endRaw || userDoc.employment.endDate || null;
+      }
+    }
+
+    if (!startRaw || !endRaw) {
+      return { durationDays: null, currentDay: null, startDate: null, endDate: null };
+    }
+
+    const startDate = new Date(startRaw);
+    const endDate = new Date(endRaw);
+    if (isNaN(startDate.getTime()) || isNaN(endDate.getTime()) || endDate <= startDate) {
+      return { durationDays: null, currentDay: null, startDate: null, endDate: null };
+    }
+
+    const MS_PER_DAY = 24 * 60 * 60 * 1000;
+    const durationDays = Math.max(1, Math.round((endDate.getTime() - startDate.getTime()) / MS_PER_DAY));
+    const elapsedDays = Math.floor((Date.now() - startDate.getTime()) / MS_PER_DAY) + 1;
+    const currentDay = Math.max(1, Math.min(durationDays, elapsedDays));
+
+    return { durationDays, currentDay, startDate, endDate };
+  } catch (err) {
+    console.warn('Could not resolve intern duration context:', err.message);
+    return { durationDays: null, currentDay: null, startDate: null, endDate: null };
+  }
+}
+
+// Filter course videos by intern's duration cap (if any)
+function getVisibleCourseVideos(courseVideos, durationCtx) {
+  const list = courseVideos || [];
+  if (!durationCtx || !durationCtx.durationDays) return list;
+  return list.filter((v) => (Number(v.dayNumber) || 1) <= durationCtx.durationDays);
+}
+
+// Helper to initialize enrollment video timeline (unlocks all Day 1 videos initially)
+function buildInitialVideoProgress(courseVideos, assignedAt = new Date(), durationCtx = null) {
+  const initialUnlockedDay = 1;
+
+  return (courseVideos || []).map((vid, idx) => {
+    const dayNumber = Number(vid.dayNumber) || 1;
+    const isUnlocked = dayNumber <= initialUnlockedDay;
     const deadlineDays = vid.rules?.deadlineDays || 3;
-    const unlockedAt = isFirst ? assignedAt : null;
-    const deadline = isFirst
+    const unlockedAt = isUnlocked ? assignedAt : null;
+    const deadline = isUnlocked
       ? new Date(assignedAt.getTime() + deadlineDays * 24 * 60 * 60 * 1000)
       : null;
 
     return {
       videoId: vid._id,
       order: vid.order || idx + 1,
+      dayNumber,
       title: vid.title,
-      isUnlocked: isFirst,
+      isUnlocked,
       unlockedAt,
       deadline,
       isCompleted: false,
@@ -92,6 +159,109 @@ function buildInitialVideoProgress(courseVideos, assignedAt = new Date()) {
       isOverdue: false,
     };
   });
+}
+
+// Synchronize day-based unlocks (calendar day AND completing all videos of previous days) & progress
+function syncDayBasedUnlocks(enrollment, courseVideos, durationCtx = null) {
+  const now = new Date();
+  let modified = false;
+  const videos = courseVideos || [];
+  if (!Array.isArray(enrollment.videosProgress)) {
+    enrollment.videosProgress = [];
+    modified = true;
+  }
+
+  // Ensure every course video has a progress entry and synced dayNumber
+  const progressMap = new Map();
+  for (const vp of enrollment.videosProgress) {
+    if (vp.videoId) progressMap.set(vp.videoId.toString(), vp);
+  }
+
+  for (let i = 0; i < videos.length; i++) {
+    const vid = videos[i];
+    const dayNumber = Number(vid.dayNumber) || 1;
+    let vp = progressMap.get(vid._id.toString());
+    if (!vp) {
+      vp = {
+        videoId: vid._id,
+        order: vid.order || i + 1,
+        dayNumber,
+        title: vid.title,
+        isUnlocked: false,
+        unlockedAt: null,
+        deadline: null,
+        isCompleted: false,
+        completedAt: null,
+        watchTimeSeconds: 0,
+        watchPercentage: 0,
+        isOverdue: false,
+      };
+      enrollment.videosProgress.push(vp);
+      progressMap.set(vid._id.toString(), vp);
+      modified = true;
+    } else if ((Number(vp.dayNumber) || 1) !== dayNumber) {
+      vp.dayNumber = dayNumber;
+      modified = true;
+    }
+  }
+
+  // Group visible videos by dayNumber to check consecutive day completions
+  const visibleVideos = getVisibleCourseVideos(videos, durationCtx);
+  const videosByDay = new Map();
+  for (const vid of visibleVideos) {
+    const d = Number(vid.dayNumber) || 1;
+    if (!videosByDay.has(d)) videosByDay.set(d, []);
+    videosByDay.get(d).push(vid);
+  }
+
+  let completedSequentialDay = 1;
+  const sortedDays = Array.from(videosByDay.keys()).sort((a, b) => a - b);
+  for (const d of sortedDays) {
+    const dayVids = videosByDay.get(d);
+    const allDone = dayVids.every((v) => progressMap.get(v._id.toString())?.isCompleted);
+    if (allDone) {
+      completedSequentialDay = d + 1;
+    } else {
+      break;
+    }
+  }
+
+  let maxUnlockedDay = durationCtx?.currentDay
+    ? Math.min(durationCtx.currentDay, completedSequentialDay)
+    : completedSequentialDay;
+  if (durationCtx?.durationDays) {
+    maxUnlockedDay = Math.min(maxUnlockedDay, durationCtx.durationDays);
+  }
+
+  for (const vid of visibleVideos) {
+    const d = Number(vid.dayNumber) || 1;
+    const vp = progressMap.get(vid._id.toString());
+    if (vp && d <= maxUnlockedDay && !vp.isUnlocked) {
+      const deadlineDays = vid.rules?.deadlineDays || 3;
+      vp.isUnlocked = true;
+      vp.unlockedAt = vp.unlockedAt || now;
+      vp.deadline = vp.deadline || new Date(now.getTime() + deadlineDays * 24 * 60 * 60 * 1000);
+      modified = true;
+    }
+  }
+
+  // Recalculate progress against visible (duration-capped) videos
+  const totalVisible = visibleVideos.length;
+  const completedVisible = visibleVideos.filter((v) => progressMap.get(v._id.toString())?.isCompleted).length;
+  const newPct = totalVisible > 0 ? Math.round((completedVisible / totalVisible) * 100) : 0;
+  if (enrollment.progressPercentage !== newPct) {
+    enrollment.progressPercentage = newPct;
+    modified = true;
+  }
+  if (newPct === 100 && totalVisible > 0 && enrollment.status !== 'completed') {
+    enrollment.status = 'completed';
+    modified = true;
+  } else if (newPct > 0 && newPct < 100 && enrollment.status === 'enrolled') {
+    enrollment.status = 'in-progress';
+    modified = true;
+  }
+
+  return modified;
 }
 
 // Helper to update overdue flags
@@ -202,6 +372,7 @@ exports.createCourse = async (req, res) => {
       }
       return {
         order: v.order || idx + 1,
+        dayNumber: Number(v.dayNumber) || 1,
         title: v.title || `Lesson ${idx + 1}`,
         description: v.description || '',
         youtubeUrl: v.youtubeUrl || '',
@@ -638,11 +809,14 @@ exports.getMyCourses = async (req, res) => {
         .map((e) => e.courseId._id.toString())
     );
 
+    // Resolve intern duration context (if intern with start/end dates)
+    const durationCtx = isIntern ? await getInternDurationContext(req) : { durationDays: null, currentDay: null };
+
     // Auto-enroll user into public courses without requiring manual HR assignment
     for (const pubCourse of publicCourses) {
       const courseIdStr = pubCourse._id.toString();
       if (!enrolledCourseIds.has(courseIdStr)) {
-        const initialProgress = buildInitialVideoProgress(pubCourse.videos);
+        const initialProgress = buildInitialVideoProgress(pubCourse.videos, new Date(), durationCtx);
         const newEnrollment = await LMSEnrollment.create({
           companyId,
           courseId: pubCourse._id,
@@ -663,56 +837,65 @@ exports.getMyCourses = async (req, res) => {
       }
     }
 
-    // Format response
-    const data = enrollments
-      .filter((e) => e.courseId)
-      .map((enrollment) => {
-        const isOverdue = evaluateOverdueStatus(enrollment.videosProgress);
-        const course = enrollment.courseId;
-        const banner = course.bannerUrl || course.thumbnailUrl || '';
-        const courseVideos = course.videos || [];
-        const userProgress = enrollment.videosProgress || [];
-        const totalDurationSeconds = courseVideos.reduce(
-          (sum, v) => sum + (Number(v.durationSeconds) || 0),
-          0
-        );
-        let watchedSeconds = 0;
-        courseVideos.forEach((v) => {
-          const vp = userProgress.find(
-            (p) => p.videoId && v._id && p.videoId.toString() === v._id.toString()
-          );
-          if (vp) {
-            const vDur = Number(v.durationSeconds) || 0;
-            if (vp.isCompleted) {
-              watchedSeconds += vDur;
-            } else {
-              const wSec = Number(vp.watchTimeSeconds) || 0;
-              const pSec = Math.round(((Number(vp.watchPercentage) || 0) / 100) * vDur);
-              watchedSeconds += Math.min(vDur, Math.max(wSec, pSec));
-            }
-          }
-        });
+    // Format response (syncing day-based unlocks & applying duration cap)
+    const data = [];
+    for (const enrollment of enrollments) {
+      if (!enrollment.courseId) continue;
+      const course = enrollment.courseId;
+      const wasModified = syncDayBasedUnlocks(enrollment, course.videos || [], durationCtx);
+      const isOverdue = evaluateOverdueStatus(enrollment.videosProgress);
+      if (wasModified) {
+        await enrollment.save();
+      }
 
-        return {
-          enrollmentId: enrollment._id,
-          courseId: course._id,
-          title: course.title,
-          code: course.code,
-          description: course.description,
-          category: course.category,
-          visibility: course.visibility || 'all',
-          isSuggested: ['all', 'interns', 'employees'].includes(course.visibility || 'all'),
-          bannerUrl: banner,
-          thumbnailUrl: banner,
-          assignedAt: enrollment.assignedAt,
-          status: isOverdue ? 'overdue' : enrollment.status,
-          progressPercentage: enrollment.progressPercentage,
-          totalVideos: courseVideos.length,
-          completedVideos: userProgress.filter((v) => v.isCompleted).length,
-          totalDurationSeconds,
-          watchedSeconds,
-        };
+      const banner = course.bannerUrl || course.thumbnailUrl || '';
+      const courseVideos = getVisibleCourseVideos(course.videos || [], durationCtx);
+      const userProgress = enrollment.videosProgress || [];
+      const totalDurationSeconds = courseVideos.reduce(
+        (sum, v) => sum + (Number(v.durationSeconds) || 0),
+        0
+      );
+      let watchedSeconds = 0;
+      let completedVideos = 0;
+      courseVideos.forEach((v) => {
+        const vp = userProgress.find(
+          (p) => p.videoId && v._id && p.videoId.toString() === v._id.toString()
+        );
+        if (vp) {
+          const vDur = Number(v.durationSeconds) || 0;
+          if (vp.isCompleted) {
+            completedVideos++;
+            watchedSeconds += vDur;
+          } else {
+            const wSec = Number(vp.watchTimeSeconds) || 0;
+            const pSec = Math.round(((Number(vp.watchPercentage) || 0) / 100) * vDur);
+            watchedSeconds += Math.min(vDur, Math.max(wSec, pSec));
+          }
+        }
       });
+
+      data.push({
+        enrollmentId: enrollment._id,
+        courseId: course._id,
+        title: course.title,
+        code: course.code,
+        description: course.description,
+        category: course.category,
+        visibility: course.visibility || 'all',
+        isSuggested: ['all', 'interns', 'employees'].includes(course.visibility || 'all'),
+        bannerUrl: banner,
+        thumbnailUrl: banner,
+        assignedAt: enrollment.assignedAt,
+        status: isOverdue ? 'overdue' : enrollment.status,
+        progressPercentage: enrollment.progressPercentage,
+        totalVideos: courseVideos.length,
+        completedVideos,
+        totalDurationSeconds,
+        watchedSeconds,
+        durationDays: durationCtx.durationDays,
+        currentDay: durationCtx.currentDay,
+      });
+    }
 
     return res.status(200).json({
       success: true,
@@ -743,9 +926,11 @@ exports.getCourseTimeline = async (req, res) => {
       userId,
     });
 
+    const durationCtx = await getInternDurationContext(req);
+
     // If not enrolled yet, auto-enroll for convenience
     if (!enrollment) {
-      const initialProgress = buildInitialVideoProgress(course.videos);
+      const initialProgress = buildInitialVideoProgress(course.videos, new Date(), durationCtx);
       enrollment = await LMSEnrollment.create({
         companyId,
         courseId: course._id,
@@ -759,11 +944,13 @@ exports.getCourseTimeline = async (req, res) => {
       });
     }
 
+    syncDayBasedUnlocks(enrollment, course.videos || [], durationCtx);
     const isOverdue = evaluateOverdueStatus(enrollment.videosProgress);
     await enrollment.save();
 
-    // Merge course video details with user progress
-    const timeline = course.videos.map((vid) => {
+    // Merge visible (duration-capped) course video details with user progress
+    const visibleVideos = getVisibleCourseVideos(course.videos || [], durationCtx);
+    const timeline = visibleVideos.map((vid) => {
       const progress = enrollment.videosProgress.find(
         (p) => p.videoId.toString() === vid._id.toString()
       ) || {};
@@ -771,6 +958,7 @@ exports.getCourseTimeline = async (req, res) => {
       return {
         videoId: vid._id,
         order: vid.order,
+        dayNumber: Number(vid.dayNumber) || 1,
         title: vid.title,
         description: vid.description,
         youtubeUrl: vid.youtubeUrl,
@@ -871,33 +1059,10 @@ exports.updateVideoProgress = async (req, res) => {
       currentProgress.isCompleted = true;
       currentProgress.completedAt = new Date();
       currentProgress.isOverdue = false;
-
-      // Unlock next video in sequence
-      const nextIdx = currentIdx + 1;
-      if (nextIdx < enrollment.videosProgress.length) {
-        const nextProgress = enrollment.videosProgress[nextIdx];
-        const nextCourseVideo = course.videos[nextIdx];
-        const deadlineDays = nextCourseVideo?.rules?.deadlineDays || 3;
-        const now = new Date();
-
-        nextProgress.isUnlocked = true;
-        nextProgress.unlockedAt = now;
-        nextProgress.deadline = new Date(now.getTime() + deadlineDays * 24 * 60 * 60 * 1000);
-      }
     }
 
-    // Recalculate progress
-    const completedCount = enrollment.videosProgress.filter((v) => v.isCompleted).length;
-    enrollment.progressPercentage = Math.round(
-      (completedCount / enrollment.videosProgress.length) * 100
-    );
-
-    if (enrollment.progressPercentage === 100) {
-      enrollment.status = 'completed';
-    } else if (enrollment.progressPercentage > 0) {
-      enrollment.status = 'in-progress';
-    }
-
+    const durationCtx = await getInternDurationContext(req);
+    syncDayBasedUnlocks(enrollment, course.videos || [], durationCtx);
     evaluateOverdueStatus(enrollment.videosProgress);
     await enrollment.save();
 

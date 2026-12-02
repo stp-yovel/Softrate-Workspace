@@ -9,6 +9,7 @@ const videoRuleSchema = new mongoose.Schema({
 
 const videoItemSchema = new mongoose.Schema({
   order: { type: Number, required: true },
+  dayNumber: { type: Number, default: 1, index: true },
   title: { type: String, required: true },
   description: { type: String, default: '' },
   youtubeUrl: { type: String, required: true },
