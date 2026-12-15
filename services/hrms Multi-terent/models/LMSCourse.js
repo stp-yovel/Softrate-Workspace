@@ -5,6 +5,7 @@ const videoRuleSchema = new mongoose.Schema({
   unlockType: { type: String, enum: ['sequential', 'immediate'], default: 'sequential' },
   minWatchPercentage: { type: Number, default: 90 }, // 90% required to complete
   preventSeekForward: { type: Boolean, default: true },
+  isSkippable: { type: Boolean, default: false },
 }, { _id: false });
 
 const videoItemSchema = new mongoose.Schema({

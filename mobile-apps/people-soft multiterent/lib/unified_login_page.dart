@@ -209,10 +209,14 @@ class _UnifiedLoginPageState extends State<UnifiedLoginPage>
     final role = data['role'] as String? ?? '';
     debugPrint("Logged in role: $role");
     final token = (data['token'] ?? data['auth_token'] ?? '') as String;
+    final refreshToken = (data['refreshToken'] ?? '') as String;
     final user = data['user'] as Map<String, dynamic>? ?? {};
 
     if (token.isNotEmpty) {
       await prefs.setString('auth_token', token);
+    }
+    if (refreshToken.isNotEmpty) {
+      await prefs.setString('refresh_token', refreshToken);
     }
     await prefs.setString('user_role', role);
     await prefs.setString(

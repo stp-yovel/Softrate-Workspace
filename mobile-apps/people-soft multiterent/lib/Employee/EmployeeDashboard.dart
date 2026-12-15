@@ -137,10 +137,11 @@ class _EmployeedashboardState extends State<Employeedashboard>
     }
   }
 
-  Future<void> fetchOfficeLocations() async {
+  Future<void> fetchOfficeLocations({bool bypassCache = false}) async {
     try {
       final res = await http.get(
         Uri.parse("${getBaseUrl()}/api/settings/public"),
+        bypassCache: bypassCache,
       );
       if (res.statusCode == 200) {
         final data = jsonDecode(res.body);
@@ -550,6 +551,10 @@ class _EmployeedashboardState extends State<Employeedashboard>
       desiredAccuracy: LocationAccuracy.high,
     );
 
+    if (_officeLocations.isEmpty) {
+      await fetchOfficeLocations(bypassCache: true);
+    }
+
     // 🔥 If no locations defined, block punch in
     if (_officeLocations.isEmpty) {
       return false;
@@ -791,6 +796,7 @@ class _EmployeedashboardState extends State<Employeedashboard>
   }
 
   Future<void> logout() async {
+    await http.revokeAuthSession();
     final prefs = await SharedPreferences.getInstance();
     await prefs.clear();
     if (!mounted) return;

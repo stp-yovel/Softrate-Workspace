@@ -63,11 +63,15 @@ router.get("/", verifyTenant, async (req, res) => {
       type = "all", // all | Employee | Intern | Walkin
       search = "",
       page = 1,
-      limit = 50
+      limit = 20
     } = req.query;
 
     const companyId = req.tenant.companyId;
-    const filter = { companyId };
+    const mongoose = require("mongoose");
+    const matchCompanyId = mongoose.Types.ObjectId.isValid(companyId)
+      ? new mongoose.Types.ObjectId(companyId)
+      : companyId;
+    const filter = { companyId: matchCompanyId };
 
     // Tab filter
     if (tab === "active") {
@@ -95,26 +99,40 @@ router.get("/", verifyTenant, async (req, res) => {
       ];
     }
 
-    const pageNum = parseInt(page, 10) || 1;
-    const limitNum = parseInt(limit, 10) || 50;
+    const pageNum = Math.max(1, parseInt(page, 10) || 1);
+    const limitNum = Math.min(100, Math.max(1, parseInt(limit, 10) || 20));
     const skip = (pageNum - 1) * limitNum;
 
-    const [items, total] = await Promise.all([
-      Shortlist.find(filter)
-        .sort({ meetDate: 1, createdAt: -1 })
-        .skip(skip)
-        .limit(limitNum)
-        .lean(),
-      Shortlist.countDocuments(filter)
-    ]);
-
-    // Metrics calculations for the stats bar
+    // Metrics & nearest-date boundary calculations
     const todayStart = new Date();
     todayStart.setHours(0, 0, 0, 0);
     const todayEnd = new Date();
     todayEnd.setHours(23, 59, 59, 999);
 
     const monthStart = new Date(todayStart.getFullYear(), todayStart.getMonth(), 1);
+
+    const [items, total] = await Promise.all([
+      Shortlist.aggregate([
+        { $match: filter },
+        {
+          $addFields: {
+            _isUpcomingOrToday: { $gte: ["$meetDate", todayStart] },
+            _sortDateKey: {
+              $cond: [
+                { $gte: ["$meetDate", todayStart] },
+                { $toLong: "$meetDate" },
+                { $multiply: [-1, { $toLong: "$meetDate" }] }
+              ]
+            }
+          }
+        },
+        { $sort: { _isUpcomingOrToday: -1, _sortDateKey: 1, createdAt: -1 } },
+        { $skip: skip },
+        { $limit: limitNum },
+        { $project: { _isUpcomingOrToday: 0, _sortDateKey: 0 } }
+      ]),
+      Shortlist.countDocuments(filter)
+    ]);
 
     const [todayCount, upcomingCount, interviewedCount, onboardedMonthCount, totalActiveCount, reschedulePendingCount] =
       await Promise.all([

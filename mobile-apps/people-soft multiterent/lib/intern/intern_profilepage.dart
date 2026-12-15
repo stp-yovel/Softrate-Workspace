@@ -437,6 +437,7 @@ class _InternProfilepageState extends State<InternProfilepage> {
 
     if (shouldLogout != true) return;
 
+    await http.revokeAuthSession();
     final prefs = await SharedPreferences.getInstance();
 
     // Preserve profile picture paths for all users if they exist

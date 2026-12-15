@@ -1318,8 +1318,7 @@ class _InternAttendanceDetailsState extends State<InternAttendanceDetails> {
       await MediaStore.ensureInitialized();
       MediaStore.appFolder = "SoftPeople";
 
-      final prefs = await SharedPreferences.getInstance();
-      final token = prefs.getString('auth_token') ?? '';
+      final token = await http.getValidAuthToken() ?? '';
 
       final dio = Dio();
 

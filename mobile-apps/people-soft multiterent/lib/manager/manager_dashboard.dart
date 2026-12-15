@@ -296,6 +296,7 @@ class _ManagerDashboardState extends State<ManagerDashboard>
   }
 
   Future<void> _logout() async {
+    await http.revokeAuthSession();
     final prefs = await SharedPreferences.getInstance();
     await prefs.remove("manager_logged_in");
     await prefs.remove("manager_email");

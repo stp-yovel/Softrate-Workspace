@@ -403,6 +403,7 @@ class _EmployeeProfilePageState extends State<EmployeeProfilePage> {
 
     if (shouldLogout != true) return;
 
+    await http.revokeAuthSession();
     final prefs = await SharedPreferences.getInstance();
     final allKeys = prefs.getKeys();
     final profilePicData = <String, String>{};

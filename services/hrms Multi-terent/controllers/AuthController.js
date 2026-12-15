@@ -9,6 +9,92 @@ const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
 
 const PROFILE_PHOTO_SELECT = "+profilePhoto.data";
+const ACCESS_TOKEN_EXPIRES_IN = process.env.JWT_ACCESS_EXPIRES_IN || "7d";
+const REFRESH_TOKEN_EXPIRES_IN = process.env.JWT_REFRESH_EXPIRES_IN || "90d";
+
+function getRefreshSecret() {
+  return process.env.JWT_REFRESH_SECRET || process.env.JWT_SECRET;
+}
+
+function hashRefreshToken(token) {
+  return crypto.createHash("sha256").update(token).digest("hex");
+}
+
+/**
+ * Issue a signed access JWT and a rotating refresh JWT persisted (as SHA-256 hash) in the tenant DB.
+ */
+async function issueSessionTokens({ RefreshToken, user, dbName, role, roleName, familyId }) {
+  const normalizedRole = role === "intern" ? "employee" : role;
+  const normalizedRoleName = (roleName || role || "").toUpperCase();
+
+  const tokenPayload = {
+    user: {
+      id: user._id,
+      companyId: user.companyId,
+      dbName,
+      role: normalizedRole,
+      roleName: normalizedRoleName
+    }
+  };
+
+  const token = jwt.sign(
+    tokenPayload,
+    process.env.JWT_SECRET,
+    { expiresIn: ACCESS_TOKEN_EXPIRES_IN }
+  );
+
+  const tokenFamilyId = familyId || crypto.randomUUID();
+  const refreshPayload = {
+    type: "refresh",
+    jti: crypto.randomUUID(),
+    familyId: tokenFamilyId,
+    originalRole: role,
+    user: tokenPayload.user
+  };
+
+  const refreshToken = jwt.sign(
+    refreshPayload,
+    getRefreshSecret(),
+    { expiresIn: REFRESH_TOKEN_EXPIRES_IN }
+  );
+
+  const decodedRefresh = jwt.decode(refreshToken);
+  const expiresAt = decodedRefresh?.exp
+    ? new Date(decodedRefresh.exp * 1000)
+    : new Date(Date.now() + 90 * 24 * 60 * 60 * 1000);
+
+  await RefreshToken.create({
+    userId: user._id,
+    companyId: user.companyId || null,
+    dbName,
+    role,
+    roleName: normalizedRoleName,
+    tokenHash: hashRefreshToken(refreshToken),
+    familyId: tokenFamilyId,
+    expiresAt
+  });
+
+  return { token, refreshToken };
+}
+
+/**
+ * Verify that the account tied to a refresh token is still active in its tenant DB.
+ */
+async function isActiveAccountForRefresh(models, userId, originalRole) {
+  const { Intern, Employee, User } = models;
+  if (originalRole === "intern") {
+    return await Intern.findOne({ _id: userId, status: { $nin: ["completed", "drop"] } }).select("_id companyId");
+  }
+  if (originalRole === "employee" || originalRole === "manager") {
+    return await Employee.findOne({ _id: userId, status: { $nin: ["resigned", "terminated"] } }).select("_id companyId");
+  }
+  // HR / admin / hr_admin can live in User, Employee (isHr), or Intern (isHr)
+  const hrUser = await User.findById(userId).select("_id companyId");
+  if (hrUser) return hrUser;
+  const hrEmp = await Employee.findOne({ _id: userId, isHr: true, status: { $nin: ["resigned", "terminated"] } }).select("_id companyId");
+  if (hrEmp) return hrEmp;
+  return await Intern.findOne({ _id: userId, isHr: true, status: { $nin: ["completed", "drop"] } }).select("_id companyId");
+}
 
 function profilePhotoToDataUrl(profilePhoto) {
   const rawData = profilePhoto?.data;
@@ -186,7 +272,7 @@ exports.login = async (req, res) => {
     const tenantConn = getTenantConnection(dbName);
     // Only wait if not already connected — preflight warms this in background
     if (tenantConn.readyState !== 1) await waitForConnection(tenantConn);
-    const { Intern, Employee, User, DeviceChangeRequest } = getModelsForConnection(tenantConn);
+    const { Intern, Employee, User, DeviceChangeRequest, RefreshToken } = getModelsForConnection(tenantConn);
 
     // ── Special Reviewer Bypass Handling ──
     if (id.toLowerCase() === "test@peoplesoft" && password === "123456") {
@@ -199,21 +285,13 @@ exports.login = async (req, res) => {
       }
 
       if (reviewerUser) {
-        const tokenPayload = {
-          user: {
-            id: reviewerUser._id,
-            companyId: reviewerUser.companyId,
-            dbName: dbName,
-            role: reviewerRole === 'intern' ? 'employee' : reviewerRole,
-            roleName: reviewerRole.toUpperCase()
-          }
-        };
-
-        const token = jwt.sign(
-          tokenPayload,
-          process.env.JWT_SECRET,
-          { expiresIn: "7d" }
-        );
+        const { token, refreshToken } = await issueSessionTokens({
+          RefreshToken,
+          user: reviewerUser,
+          dbName,
+          role: reviewerRole,
+          roleName: reviewerRole.toUpperCase()
+        });
 
         const responseUser = serializeUser(reviewerUser);
 
@@ -222,6 +300,7 @@ exports.login = async (req, res) => {
           role: reviewerRole,
           token,
           auth_token: token,
+          refreshToken,
           user: responseUser,
           intern: responseUser,
           employee: responseUser
@@ -540,27 +619,20 @@ exports.login = async (req, res) => {
     }
 
     // ── 4. Token Generation ── (include dbName so middleware routes correctly)
-    const tokenPayload = {
-      user: {
-        id: user._id,
-        companyId: user.companyId,
-        dbName: dbName,
-        role: role === 'intern' ? 'employee' : role,
-        roleName: role.toUpperCase()
-      }
-    };
-
-    const token = jwt.sign(
-      tokenPayload,
-      process.env.JWT_SECRET,
-      { expiresIn: "7d" }
-    );
+    const { token, refreshToken } = await issueSessionTokens({
+      RefreshToken,
+      user,
+      dbName,
+      role,
+      roleName: role.toUpperCase()
+    });
 
     const response = {
       success: true,
       role,
       token,
       auth_token: token,
+      refreshToken,
       user: serializeUser(user),
       forcePasswordReset
     };
@@ -1160,7 +1232,7 @@ exports.verifyMfaLogin = async (req, res) => {
     const dbName = decoded.tempUser.dbName;
     const tenantConn = require('../db').getTenantConnection(dbName);
     await require('../db').waitForConnection(tenantConn);
-    const { Employee, User } = require('../utilities/modelLoader').getModelsForConnection(tenantConn);
+    const { Employee, User, RefreshToken } = require('../utilities/modelLoader').getModelsForConnection(tenantConn);
 
     const userId = decoded.tempUser.id;
     const role = decoded.tempUser.role;
@@ -1188,24 +1260,21 @@ exports.verifyMfaLogin = async (req, res) => {
       return res.status(401).json({ success: false, message: "Invalid MFA code" });
     }
 
-    // Generate full token
-    const tokenPayload = {
-      user: {
-        id: user._id,
-        companyId: user.companyId,
-        dbName: dbName,
-        role: role,
-        roleName: role.toUpperCase()
-      }
-    };
-
-    const token = jwt.sign(tokenPayload, process.env.JWT_SECRET, { expiresIn: "7d" });
+    // Generate full token + rotating refresh token
+    const { token, refreshToken } = await issueSessionTokens({
+      RefreshToken,
+      user,
+      dbName,
+      role,
+      roleName: role.toUpperCase()
+    });
 
     const response = {
       success: true,
       role,
       token,
       auth_token: token,
+      refreshToken,
       user: serializeUser(user)
     };
 
@@ -1331,6 +1400,129 @@ exports.disableMfa = async (req, res) => {
   } catch (err) {
     console.error("MFA Disable Error:", err);
     res.status(500).json({ success: false, message: "Server error", error: err.message });
+  }
+};
+
+/**
+ * Refresh an expired access JWT using a valid rotating refresh token.
+ * Supports all user roles (intern, employee, manager, hr).
+ */
+exports.refreshToken = async (req, res) => {
+  try {
+    const incomingToken = req.body?.refreshToken;
+    if (!incomingToken || typeof incomingToken !== "string") {
+      return res.status(400).json({ success: false, message: "Refresh token is required" });
+    }
+
+    let decoded;
+    try {
+      decoded = jwt.verify(incomingToken, getRefreshSecret(), { algorithms: ["HS256"] });
+    } catch (err) {
+      return res.status(401).json({ success: false, message: "Invalid or expired refresh token" });
+    }
+
+    if (!decoded || decoded.type !== "refresh" || !decoded.user?.id) {
+      return res.status(401).json({ success: false, message: "Invalid refresh token payload" });
+    }
+
+    const dbName = decoded.user.dbName || "hrdb";
+    const tenantConn = getTenantConnection(dbName);
+    if (tenantConn.readyState !== 1) await waitForConnection(tenantConn);
+
+    const models = getModelsForConnection(tenantConn);
+    const { RefreshToken } = models;
+
+    const tokenHash = hashRefreshToken(incomingToken);
+    const storedToken = await RefreshToken.findOne({ tokenHash });
+
+    if (!storedToken) {
+      return res.status(401).json({ success: false, message: "Refresh token not recognized" });
+    }
+
+    // Reuse detection: if an already-rotated token is replayed, revoke the entire family
+    if (storedToken.revokedAt) {
+      await RefreshToken.updateMany(
+        { familyId: storedToken.familyId, revokedAt: null },
+        { $set: { revokedAt: new Date() } }
+      );
+      return res.status(401).json({ success: false, message: "Refresh token reuse detected. Please log in again." });
+    }
+
+    if (storedToken.expiresAt <= new Date()) {
+      return res.status(401).json({ success: false, message: "Refresh token expired. Please log in again." });
+    }
+
+    const originalRole = decoded.originalRole || storedToken.role;
+    const activeUser = await isActiveAccountForRefresh(models, decoded.user.id, originalRole);
+    if (!activeUser) {
+      await RefreshToken.updateMany(
+        { familyId: storedToken.familyId, revokedAt: null },
+        { $set: { revokedAt: new Date() } }
+      );
+      return res.status(401).json({ success: false, message: "Account is no longer active" });
+    }
+
+    const userPayload = {
+      _id: activeUser._id,
+      companyId: activeUser.companyId || decoded.user.companyId
+    };
+
+    const { token, refreshToken: newRefreshToken } = await issueSessionTokens({
+      RefreshToken,
+      user: userPayload,
+      dbName,
+      role: storedToken.role,
+      roleName: storedToken.roleName,
+      familyId: storedToken.familyId
+    });
+
+    storedToken.revokedAt = new Date();
+    storedToken.replacedByHash = hashRefreshToken(newRefreshToken);
+    await storedToken.save();
+
+    return res.json({
+      success: true,
+      token,
+      auth_token: token,
+      refreshToken: newRefreshToken
+    });
+  } catch (err) {
+    console.error("Refresh Token Error:", err);
+    return res.status(500).json({ success: false, message: "Server error", error: err.message });
+  }
+};
+
+/**
+ * Revoke a refresh token on explicit logout.
+ */
+exports.logout = async (req, res) => {
+  try {
+    const incomingToken = req.body?.refreshToken;
+    if (incomingToken && typeof incomingToken === "string") {
+      try {
+        const decoded = jwt.verify(incomingToken, getRefreshSecret(), {
+          algorithms: ["HS256"],
+          ignoreExpiration: true
+        });
+        const dbName = decoded?.user?.dbName || "hrdb";
+        const tenantConn = getTenantConnection(dbName);
+        if (tenantConn.readyState !== 1) await waitForConnection(tenantConn);
+        const { RefreshToken } = getModelsForConnection(tenantConn);
+
+        const tokenHash = hashRefreshToken(incomingToken);
+        await RefreshToken.updateOne(
+          { tokenHash, revokedAt: null },
+          { $set: { revokedAt: new Date() } }
+        );
+      } catch (innerErr) {
+        // Ignore malformed tokens during logout so client logout always succeeds
+      }
+    }
+
+    return res.json({ success: true, message: "Logged out successfully" });
+  } catch (err) {
+    console.error("Logout Error:", err);
+    return res.status(500).json({ success: false, message: "Server error", error: err.message });
   }
 };
 

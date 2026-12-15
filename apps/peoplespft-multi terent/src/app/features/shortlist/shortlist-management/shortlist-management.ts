@@ -161,6 +161,10 @@ export class ShortlistManagementComponent implements OnInit {
   activeTab = signal<'active' | 'interviewed' | 'onboarded' | 'rejected' | 'reschedule' | 'all'>('active');
   selectedType = signal<'all' | 'Employee' | 'Intern'>('all');
   searchQuery = signal('');
+  currentPage = signal(1);
+  pageSize = signal(20);
+  totalItems = signal(0);
+  totalPages = signal(1);
 
   metrics = signal({
     todayCount: 0,
@@ -250,13 +254,20 @@ export class ShortlistManagementComponent implements OnInit {
     const params: any = {
       tab: this.activeTab(),
       type: this.selectedType(),
-      search: this.searchQuery()
+      search: this.searchQuery(),
+      page: this.currentPage(),
+      limit: this.pageSize()
     };
 
     this.apiService.getShortlistedCandidates(params).subscribe({
       next: (res: any) => {
         this.isLoading.set(false);
         this.candidates.set(res?.data || []);
+        if (res?.pagination) {
+          this.totalItems.set(res.pagination.total || 0);
+          this.totalPages.set(Math.max(1, res.pagination.totalPages || 1));
+          this.currentPage.set(res.pagination.page || 1);
+        }
         if (res?.metrics) {
           this.metrics.set(res.metrics);
         }
@@ -271,16 +282,51 @@ export class ShortlistManagementComponent implements OnInit {
 
   setTab(tab: 'active' | 'interviewed' | 'onboarded' | 'rejected' | 'reschedule' | 'all') {
     this.activeTab.set(tab);
+    this.currentPage.set(1);
     this.loadCandidates();
   }
 
   setTypeFilter(type: 'all' | 'Employee' | 'Intern') {
     this.selectedType.set(type);
+    this.currentPage.set(1);
     this.loadCandidates();
   }
 
   onSearchChange() {
+    this.currentPage.set(1);
     this.loadCandidates();
+  }
+
+  goToPage(page: number) {
+    if (page < 1 || page > this.totalPages() || page === this.currentPage()) return;
+    this.currentPage.set(page);
+    this.loadCandidates();
+  }
+
+  onPageSizeChange(size: number) {
+    this.pageSize.set(Number(size) || 20);
+    this.currentPage.set(1);
+    this.loadCandidates();
+  }
+
+  getVisiblePages(): number[] {
+    const total = this.totalPages();
+    const current = this.currentPage();
+    const pages: number[] = [];
+    const start = Math.max(1, current - 2);
+    const end = Math.min(total, current + 2);
+    for (let i = start; i <= end; i++) {
+      pages.push(i);
+    }
+    return pages;
+  }
+
+  getShowingRange(): { start: number; end: number } {
+    const total = this.totalItems();
+    if (total === 0) return { start: 0, end: 0 };
+    const start = (this.currentPage() - 1) * this.pageSize() + 1;
+    const end = Math.min(total, this.currentPage() * this.pageSize());
+    return { start, end };
   }
 
   // ── Remarks Drawer ──────────────────────────────────────────────────────────

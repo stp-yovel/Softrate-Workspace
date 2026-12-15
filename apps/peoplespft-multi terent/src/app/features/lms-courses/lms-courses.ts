@@ -99,6 +99,7 @@ export class LMSCourses implements OnInit {
         youtubeUrl: '',
         deadlineDays: 3,
         unlockType: 'sequential',
+        isSkippable: false,
       },
     ],
   };
@@ -158,6 +159,7 @@ export class LMSCourses implements OnInit {
           youtubeUrl: '',
           deadlineDays: 3,
           unlockType: 'sequential',
+          isSkippable: false,
         },
       ],
     };
@@ -178,6 +180,7 @@ export class LMSCourses implements OnInit {
           youtubeUrl: v.youtubeUrl || '',
           deadlineDays: v.rules?.deadlineDays || 3,
           unlockType: v.rules?.unlockType || 'sequential',
+          isSkippable: Boolean(v.rules?.isSkippable ?? v.isSkippable),
         }))
       : [
           {
@@ -185,6 +188,7 @@ export class LMSCourses implements OnInit {
             youtubeUrl: '',
             deadlineDays: 3,
             unlockType: 'sequential',
+            isSkippable: false,
           },
         ];
 
@@ -227,6 +231,7 @@ export class LMSCourses implements OnInit {
       youtubeUrl: '',
       deadlineDays: 3,
       unlockType: 'sequential',
+      isSkippable: false,
     });
   }
 
@@ -254,6 +259,7 @@ export class LMSCourses implements OnInit {
         unlockType: v.unlockType || 'sequential',
         minWatchPercentage: 90,
         preventSeekForward: true,
+        isSkippable: Boolean(v.isSkippable),
       },
     }));
 

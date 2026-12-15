@@ -383,6 +383,7 @@ exports.createCourse = async (req, res) => {
           unlockType: v.rules?.unlockType || 'sequential',
           minWatchPercentage: v.rules?.minWatchPercentage || 90,
           preventSeekForward: v.rules?.preventSeekForward !== false,
+          isSkippable: Boolean(v.isSkippable ?? v.rules?.isSkippable),
         },
       };
     });
@@ -526,6 +527,7 @@ exports.updateCourse = async (req, res) => {
             unlockType: v.unlockType || v.rules?.unlockType || 'sequential',
             minWatchPercentage: v.rules?.minWatchPercentage || 90,
             preventSeekForward: v.rules?.preventSeekForward !== false,
+            isSkippable: Boolean(v.isSkippable ?? v.rules?.isSkippable),
           },
         };
       });
@@ -964,6 +966,7 @@ exports.getCourseTimeline = async (req, res) => {
         youtubeUrl: vid.youtubeUrl,
         youtubeVideoId: vid.youtubeVideoId,
         durationSeconds: vid.durationSeconds,
+        isSkippable: Boolean(vid.rules?.isSkippable ?? vid.isSkippable),
         rules: vid.rules,
         isUnlocked: progress.isUnlocked || false,
         unlockedAt: progress.unlockedAt || null,

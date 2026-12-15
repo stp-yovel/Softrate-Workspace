@@ -18,6 +18,17 @@ const loginLimiter = rateLimit({
     message: "Too many login attempts. Please try again in 15 minutes."
   }
 });
+
+const refreshLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000, // 15 minutes
+  max: 60,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: {
+    success: false,
+    message: "Too many token refresh requests. Please try again shortly."
+  }
+});
 // ──────────────────────────────────────────────────────────────────────────
 
 const profilePhotoUpload = multer({
@@ -42,6 +53,8 @@ const handleProfilePhotoUpload = (req, res, next) => {
 
 router.post("/login", loginLimiter, loginPreflight, authController.login);
 router.post("/unified-login", loginLimiter, loginPreflight, authController.login);
+router.post("/refresh", refreshLimiter, authController.refreshToken);
+router.post("/logout", authController.logout);
 router.get("/me", verifyTenant, authController.getMe);
 router.patch("/me/profile-photo", verifyTenant, handleProfilePhotoUpload, authController.updateProfilePhoto);
 router.delete("/me/profile-photo", verifyTenant, authController.removeProfilePhoto);

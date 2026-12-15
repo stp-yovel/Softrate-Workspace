@@ -1333,7 +1333,7 @@ class _EmployeeattendancedetailsState extends State<Employeeattendancedetails> {
       MediaStore.appFolder = "SoftPeople";
 
       final prefs = await SharedPreferences.getInstance();
-      final token = prefs.getString('auth_token') ?? prefs.getString('hr_auth_token') ?? '';
+      final token = await http.getValidAuthToken() ?? '';
       final companyCode = prefs.getString('companyCode') ?? '';
 
       final dio = Dio();

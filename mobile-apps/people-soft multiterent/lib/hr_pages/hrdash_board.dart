@@ -65,10 +65,11 @@ class _HrdashBoardState extends State<HrdashBoard>
   String? holidayReason;
   List<dynamic> _officeLocations = [];
 
-  Future<void> fetchOfficeLocations() async {
+  Future<void> fetchOfficeLocations({bool bypassCache = false}) async {
     try {
       final res = await http.get(
         Uri.parse("${getBaseUrl()}/api/settings/public"),
+        bypassCache: bypassCache,
       );
       if (res.statusCode == 200) {
         final data = jsonDecode(res.body);
@@ -122,6 +123,9 @@ class _HrdashBoardState extends State<HrdashBoard>
     final position = await Geolocator.getCurrentPosition(
       desiredAccuracy: LocationAccuracy.high,
     );
+    if (_officeLocations.isEmpty) {
+      await fetchOfficeLocations(bypassCache: true);
+    }
     if (_officeLocations.isEmpty) return false;
     for (var loc in _officeLocations) {
       try {
@@ -647,6 +651,7 @@ class _HrdashBoardState extends State<HrdashBoard>
 
   /// LOGOUT FUNCTION
   Future<void> _logout() async {
+    await http.revokeAuthSession();
     final prefs = await SharedPreferences.getInstance();
     await prefs.remove("hr_logged_in");
 

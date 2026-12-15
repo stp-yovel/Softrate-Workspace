@@ -215,6 +215,54 @@
         </tbody>
       </table>
     </div>
+
+    <!-- PAGINATION BAR -->
+    <div class="pagination-bar" *ngIf="!isLoading() && totalItems() > 0">
+      <div class="pagination-info">
+        Showing <strong>{{ getShowingRange().start }}–{{ getShowingRange().end }}</strong> of <strong>{{ totalItems() }}</strong>
+      </div>
+
+      <div class="pagination-controls">
+        <select
+          class="page-size-select"
+          [ngModel]="pageSize()"
+          (ngModelChange)="onPageSizeChange($event)"
+          aria-label="Rows per page"
+        >
+          <option [ngValue]="20">20 / page</option>
+          <option [ngValue]="50">50 / page</option>
+          <option [ngValue]="100">100 / page</option>
+        </select>
+
+        <button
+          type="button"
+          class="page-btn"
+          [disabled]="currentPage() <= 1"
+          (click)="goToPage(currentPage() - 1)"
+        >
+          Prev
+        </button>
+
+        <button
+          type="button"
+          class="page-btn"
+          *ngFor="let p of getVisiblePages()"
+          [class.active]="p === currentPage()"
+          (click)="goToPage(p)"
+        >
+          {{ p }}
+        </button>
+
+        <button
+          type="button"
+          class="page-btn"
+          [disabled]="currentPage() >= totalPages()"
+          (click)="goToPage(currentPage() + 1)"
+        >
+          Next
+        </button>
+      </div>
+    </div>
   </div>
 
   <!-- RIGHT: VERTICAL ACTION SIDEBAR -->
